@@ -171,6 +171,7 @@ router.get('/dashboard', checkPermission('DEEPAVALI_DASHBOARD', 'CanView'), asyn
   const todayModes = { CASH: 0, UPI: 0, BANK: 0, total: 0, count: 0 };
   const paymentModeSplit = { CASH: 0, UPI: 0, BANK: 0 };
   const dailyMap = new Map();
+  const staffMap = new Map();
   let overallCollected = 0;
   let rangeCollected = 0;
   let totalReceipts = 0;
@@ -198,6 +199,15 @@ router.get('/dashboard', checkPermission('DEEPAVALI_DASHBOARD', 'CanView'), asyn
       bucket[mode] = (bucket[mode] || 0) + amt;
       bucket.total += amt;
       bucket.count += 1;
+
+      const staffKey = String(c.created_by_name || 'Staff').trim() || 'Staff';
+      if (!staffMap.has(staffKey)) {
+        staffMap.set(staffKey, { staffName: staffKey, CASH: 0, UPI: 0, BANK: 0, total: 0, receipts: 0 });
+      }
+      const sb = staffMap.get(staffKey);
+      sb[mode] = (sb[mode] || 0) + amt;
+      sb.total += amt;
+      sb.receipts += 1;
     }
 
     return {
@@ -208,6 +218,7 @@ router.get('/dashboard', checkPermission('DEEPAVALI_DASHBOARD', 'CanView'), asyn
   });
 
   const dailyTrend = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+  const staffBreakdown = Array.from(staffMap.values()).sort((a, b) => b.total - a.total);
 
   let activeMembers = 0;
   let ongoingMembers = 0;
@@ -332,6 +343,7 @@ router.get('/dashboard', checkPermission('DEEPAVALI_DASHBOARD', 'CanView'), asyn
       ],
       planPerformance,
       weekBuckets,
+      staffBreakdown,
     },
     defaultedList: evaluatedMembers.filter((m) => m.status !== 'SETTLED' && m.evaluation.isTwoMonthDefault).slice(0, 10),
     recentCollections: formattedCollections.slice(-8).reverse(),
@@ -957,10 +969,7 @@ router.post('/collections', requirePermission('collections', 'add'), async (req,
   if (!mode) {
     return res.status(400).json({ error: 'Payment Mode must be CASH, UPI, or BANK' });
   }
-  const cleanRef = mode === 'CASH' ? null : String(referenceNo).trim();
-  if ((mode === 'UPI' || mode === 'BANK') && !cleanRef) {
-    return res.status(400).json({ error: `Reference / Transaction ID is required for ${mode}` });
-  }
+  const cleanRef = mode === 'CASH' ? null : (String(referenceNo || '').trim() || null);
 
   const todayStr = getLocalDateStr();
   const finalDate = collectionDate || todayStr;
@@ -988,12 +997,6 @@ router.post('/collections', requirePermission('collections', 'add'), async (req,
   const member = evalList[0];
   if (member.status === 'SETTLED') {
     return res.status(409).json({ error: 'Card is already SETTLED. Further collections are blocked.' });
-  }
-  if (member.evaluation?.isTwoMonthDefault && !allowDefaultedRecovery) {
-    return res.status(409).json({
-      code: 'DEFAULT_RECOVERY_CONFIRM',
-      error: `2-Month Continuous Default (${member.evaluation.defaultMonthsLabel}) — Confirm grace recovery collection before saving.`,
-    });
   }
 
   const slotsRes = await pool
@@ -1026,7 +1029,7 @@ router.post('/collections', requirePermission('collections', 'add'), async (req,
       .input('collection_date', sql.Date, finalDate)
       .input('amount_received', sql.Decimal(12, 2), amt)
       .input('payment_mode', sql.NVarChar(20), mode)
-      .input('reference_no', sql.NVarChar(120), mode === 'CASH' ? null : String(referenceNo).trim())
+      .input('reference_no', sql.NVarChar(120), cleanRef)
       .input('remarks', sql.NVarChar(300), String(remarks || '').trim())
       .input('allocation_summary', sql.NVarChar(sql.MAX), preview.summaryText)
       .input('created_by_name', sql.NVarChar(120), req.user.fullName)
@@ -1099,10 +1102,8 @@ router.put('/collections/:id', requirePermission('collections', 'edit'), async (
   if (!['CASH', 'UPI', 'BANK'].includes(mode)) {
     return res.status(400).json({ error: 'Payment Mode must be CASH, UPI, or BANK' });
   }
-  const cleanRef = mode === 'CASH' ? null : String(referenceNo || cur.reference_no || '').trim();
-  if ((mode === 'UPI' || mode === 'BANK') && !cleanRef) {
-    return res.status(400).json({ error: `Reference No required for ${mode}` });
-  }
+  const rawRef = referenceNo !== undefined ? referenceNo : (cur.reference_no || '');
+  const cleanRef = mode === 'CASH' ? null : (String(rawRef || '').trim() || null);
 
   const todayStr = getLocalDateStr();
   const nextDate = collectionDate || formatDateOnly(cur.collection_date);
@@ -1277,9 +1278,10 @@ router.post('/lucky-draws', requirePermission('luckyDraw', 'add'), async (req, r
     allowDuplicateRank = false,
   } = req.body || {};
 
-  if (!planId || !drawRound || !prizeRank || !memberId || !giftItem) {
-    return res.status(400).json({ error: 'Plan, Draw Round, Prize Rank, Winner Card, and Gift Item are required' });
+  if (!planId || !drawRound || !prizeRank || !memberId) {
+    return res.status(400).json({ error: 'Plan, Draw Round, Prize Rank, and Winner Card are required' });
   }
+  const finalGiftItem = String(giftItem || '').trim() || 'Gift Pending';
   const rankNum = parseInt(prizeRank, 10);
   const estVal = Number(estimatedValue || 0);
   if (!Number.isFinite(rankNum) || rankNum < 1 || !Number.isFinite(estVal) || estVal < 0) {
@@ -1291,9 +1293,8 @@ router.post('/lucky-draws', requirePermission('luckyDraw', 'add'), async (req, r
     .request()
     .input('member_id', sql.Int, Number(memberId))
     .query(`
-      SELECT m.id, m.plan_id, m.status, p.max_lucky_prizes
+      SELECT m.id, m.plan_id, m.status
       FROM dbo.deepavali_members m
-      JOIN dbo.deepavali_plans p ON p.id = m.plan_id
       WHERE m.id = @member_id
     `);
   if (memberCheck.recordset.length === 0) {
@@ -1305,9 +1306,6 @@ router.post('/lucky-draws', requirePermission('luckyDraw', 'add'), async (req, r
   }
   if (winMember.status === 'SETTLED') {
     return res.status(409).json({ error: 'Settled cards cannot be assigned a new Lucky Draw prize' });
-  }
-  if (rankNum > Number(winMember.max_lucky_prizes || 10)) {
-    return res.status(400).json({ error: `Prize Rank cannot exceed plan limit (#${winMember.max_lucky_prizes})` });
   }
 
   const dupWinner = await pool
@@ -1351,7 +1349,7 @@ router.post('/lucky-draws', requirePermission('luckyDraw', 'add'), async (req, r
     .input('draw_date', sql.Date, finalDrawDate)
     .input('prize_rank', sql.Int, Number(prizeRank))
     .input('member_id', sql.Int, Number(memberId))
-    .input('gift_item', sql.NVarChar(180), String(giftItem).trim())
+    .input('gift_item', sql.NVarChar(180), finalGiftItem)
     .input('estimated_value', sql.Decimal(12, 2), Number(estimatedValue || 0))
     .input('delivery_status', sql.NVarChar(20), status)
     .input('delivered_date', sql.Date, finalDeliveredDate)
@@ -1374,7 +1372,7 @@ router.post('/lucky-draws', requirePermission('luckyDraw', 'add'), async (req, r
     action: 'CREATE_WINNER',
     entityType: 'LUCKY_DRAW',
     entityId: ins.recordset[0].id,
-    summary: `Rank #${prizeRank} winner (${giftItem}) in ${drawRound}`,
+    summary: `Rank #${prizeRank} winner (${finalGiftItem}) in ${drawRound}`,
     user: req.user,
   });
 
@@ -1415,9 +1413,10 @@ router.put('/lucky-draws/:id', requirePermission('luckyDraw', 'edit'), async (re
   const id = parseInt(req.params.id, 10);
   const { drawRound, drawDate, prizeRank, giftItem, estimatedValue = 0, deliveryStatus = 'PENDING', deliveredDate = null, remarks = '' } = req.body || {};
 
-  if (!drawRound || !prizeRank || !giftItem) {
-    return res.status(400).json({ error: 'Draw Round, Prize Rank, and Gift Item are required' });
+  if (!drawRound || !prizeRank) {
+    return res.status(400).json({ error: 'Draw Round and Prize Rank are required' });
   }
+  const finalGiftItem = String(giftItem || '').trim() || 'Gift Pending';
   const rankNum = parseInt(prizeRank, 10);
   const estVal = Number(estimatedValue || 0);
   if (!Number.isFinite(rankNum) || rankNum < 1 || !Number.isFinite(estVal) || estVal < 0) {
@@ -1440,7 +1439,7 @@ router.put('/lucky-draws/:id', requirePermission('luckyDraw', 'edit'), async (re
     .input('draw_round', sql.NVarChar(120), String(drawRound).trim())
     .input('draw_date', sql.Date, finalDrawDate)
     .input('prize_rank', sql.Int, rankNum)
-    .input('gift_item', sql.NVarChar(180), String(giftItem).trim())
+    .input('gift_item', sql.NVarChar(180), finalGiftItem)
     .input('estimated_value', sql.Decimal(12, 2), estVal)
     .input('delivery_status', sql.NVarChar(20), status)
     .input('delivered_date', sql.Date, finalDeliveredDate)
@@ -1533,6 +1532,8 @@ router.post('/settlements', requirePermission('settlement', 'add'), async (req, 
     settlementDate,
     settlementMode,
     textileInvoiceNo = '',
+    bonusAmount,
+    penaltyDeduction,
     giftIssued = false,
     giftItemNote = '',
     isMidTermOverride = false,
@@ -1558,20 +1559,13 @@ router.post('/settlements', requirePermission('settlement', 'add'), async (req, 
   }
 
   const calc = calculateSettlementEligibility(member, member.evaluation);
-  if (calc.requiresMidTermOverride) {
-    if (!req.user.isAdmin) {
-      return res.status(403).json({
-        code: 'MID_TERM_ADMIN_ONLY',
-        error: 'Rule 4 Mid-Term Refund Block: Only Super Admin can authorize a mid-term override settlement.',
-      });
-    }
-    if (!isMidTermOverride || !String(overrideReason).trim()) {
-      return res.status(403).json({
-        code: 'MID_TERM_BLOCK',
-        error: 'Rule 4 Mid-Term Refund Block: Scheme end month not reached. Admin override with reason is required.',
-      });
-    }
+  const finalBonus = bonusAmount !== undefined && bonusAmount !== '' ? Number(bonusAmount) : calc.bonusAmount;
+  const finalPenalty = penaltyDeduction !== undefined && penaltyDeduction !== '' ? Number(penaltyDeduction) : calc.penaltyDeduction;
+  if (!Number.isFinite(finalBonus) || finalBonus < 0 || !Number.isFinite(finalPenalty) || finalPenalty < 0) {
+    return res.status(400).json({ error: 'Bonus and Penalty amounts cannot be negative' });
   }
+  const finalNetPayable = Math.max(0, Number((calc.totalPaid + finalBonus - finalPenalty).toFixed(2)));
+  const finalIsMidTerm = Boolean(isMidTermOverride || calc.isMidTerm);
 
   const todayStr = getLocalDateStr();
   const finalDate = settlementDate || todayStr;
@@ -1592,12 +1586,12 @@ router.post('/settlements', requirePermission('settlement', 'add'), async (req, 
       .input('member_id', sql.Int, member.id)
       .input('settlement_date', sql.Date, finalDate)
       .input('total_paid', sql.Decimal(12, 2), calc.totalPaid)
-      .input('bonus_amount', sql.Decimal(12, 2), calc.bonusAmount)
-      .input('penalty_deduction', sql.Decimal(12, 2), calc.penaltyDeduction)
-      .input('net_payable', sql.Decimal(12, 2), calc.netPayable)
+      .input('bonus_amount', sql.Decimal(12, 2), finalBonus)
+      .input('penalty_deduction', sql.Decimal(12, 2), finalPenalty)
+      .input('net_payable', sql.Decimal(12, 2), finalNetPayable)
       .input('eligibility_type', sql.NVarChar(30), calc.eligibilityType)
-      .input('is_mid_term_override', sql.Bit, Boolean(isMidTermOverride))
-      .input('override_reason', sql.NVarChar(300), isMidTermOverride ? String(overrideReason).trim() : null)
+      .input('is_mid_term_override', sql.Bit, finalIsMidTerm)
+      .input('override_reason', sql.NVarChar(300), String(overrideReason || '').trim() || null)
       .input('settlement_mode', sql.NVarChar(30), settlementMode)
       .input('textile_invoice_no', sql.NVarChar(80), settlementMode === 'TEXTILE PURCHASE' ? String(textileInvoiceNo || '').trim() : null)
       .input('gift_issued', sql.Bit, Boolean(giftIssued))
@@ -1631,19 +1625,71 @@ router.post('/settlements', requirePermission('settlement', 'add'), async (req, 
       action: 'CREATE_SETTLEMENT',
       entityType: 'SETTLEMENT',
       entityId: ins.recordset[0].id,
-      summary: `Settled card ${member.card_number} (${voucherNo}): Net Rs.${calc.netPayable} via ${settlementMode}`,
+      summary: `Settled card ${member.card_number} (${voucherNo}): Net Rs.${finalNetPayable} (Bonus Rs.${finalBonus}, Penalty Rs.${finalPenalty}) via ${settlementMode}`,
       user: req.user,
     });
 
     res.status(201).json({
       ...ins.recordset[0],
       settlement_date: formatDateOnly(ins.recordset[0].settlement_date),
+      total_paid: Number(ins.recordset[0].total_paid),
+      bonus_amount: Number(ins.recordset[0].bonus_amount),
+      penalty_deduction: Number(ins.recordset[0].penalty_deduction),
+      net_payable: Number(ins.recordset[0].net_payable),
       card_number: member.card_number,
       customer_name: member.customer_name,
       mobile_number: member.mobile_number,
       plan_name: member.plan_name,
       plan_code: member.plan_code,
     });
+  } catch (err) {
+    await tx.rollback();
+    throw err;
+  }
+});
+
+router.delete('/settlements/:id', requirePermission('settlement', 'delete'), async (req, res) => {
+  const settlementId = parseInt(req.params.id, 10);
+  const pool = await getPool();
+
+  const curRes = await pool
+    .request()
+    .input('id', sql.Int, settlementId)
+    .query(`
+      SELECT s.*, m.card_number
+      FROM dbo.deepavali_settlements s
+      JOIN dbo.deepavali_members m ON m.id = s.member_id
+      WHERE s.id = @id
+    `);
+
+  if (curRes.recordset.length === 0) {
+    return res.status(404).json({ error: 'Settlement voucher not found' });
+  }
+  const cur = curRes.recordset[0];
+
+  const tx = new sql.Transaction(pool);
+  await tx.begin();
+  try {
+    await new sql.Request(tx)
+      .input('id', sql.Int, settlementId)
+      .query('DELETE FROM dbo.deepavali_settlements WHERE id = @id');
+
+    await new sql.Request(tx)
+      .input('member_id', sql.Int, cur.member_id)
+      .query("UPDATE dbo.deepavali_members SET status = 'ACTIVE' WHERE id = @member_id");
+
+    await tx.commit();
+
+    await recordAuditLog({
+      module: 'SETTLEMENT',
+      action: 'CANCEL_SETTLEMENT',
+      entityType: 'SETTLEMENT',
+      entityId: settlementId,
+      summary: `Cancelled settlement ${cur.voucher_no} for card ${cur.card_number} and reopened card to ACTIVE`,
+      user: req.user,
+    });
+
+    res.json({ success: true });
   } catch (err) {
     await tx.rollback();
     throw err;

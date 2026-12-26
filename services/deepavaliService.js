@@ -255,18 +255,19 @@ function calculateSettlementEligibility(plan, evalSummary, referenceYm = getCurr
   if (evalSummary.isTwoMonthDefault || !evalSummary.isFullyPaid) {
     const deduction = evalSummary.isTwoMonthDefault ? Math.min(totalPaid, penaltyAmount) : 0;
     const netRefundable = Math.max(0, Number((totalPaid - deduction).toFixed(2)));
-    const requiresMidTermOverride = !evalSummary.isSchemeCompleted;
+    const isMidTerm = !evalSummary.isSchemeCompleted;
 
     return {
       eligibilityType: 'DEFAULT_PENALTY',
       statusLabel: evalSummary.isTwoMonthDefault
-        ? '2-MONTH DEFAULT PENALTY APPLIED'
-        : 'INCOMPLETE CARD (REGULAR BONUS NOT ELIGIBLE)',
+        ? '2-MONTH DEFAULT (PENALTY ADJUSTABLE)'
+        : 'INCOMPLETE CARD (BONUS & PENALTY ADJUSTABLE)',
       totalPaid,
       bonusAmount: 0,
       penaltyDeduction: Number(deduction.toFixed(2)),
       netPayable: netRefundable,
-      requiresMidTermOverride,
+      isMidTerm,
+      requiresMidTermOverride: false,
       referenceYm,
     };
   }
@@ -278,6 +279,7 @@ function calculateSettlementEligibility(plan, evalSummary, referenceYm = getCurr
     bonusAmount: Number(bonusAmount.toFixed(2)),
     penaltyDeduction: 0,
     netPayable: Number((totalPaid + bonusAmount).toFixed(2)),
+    isMidTerm: false,
     requiresMidTermOverride: false,
     referenceYm,
   };
